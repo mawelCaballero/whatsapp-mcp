@@ -1,6 +1,61 @@
+# Environment variables (contains API keys, passwords, phone numbers)
+.env
+*.env
+.env.*
+
+# Python virtual environments
+venv/
+.venv/
+env/
+ENV/
+
+# VNC and logs (may contain sensitive session data)
+vnc/
+logs/
+*.log
+
+# Database files (contain all WhatsApp messages, contacts, phone numbers)
 *.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite3
+
+# WhatsApp store (session data, messages, media, phone numbers)
+whatsapp-bridge/store/
+
+# Claude Desktop config (may contain personal paths)
 claude_desktop_config.json
-whatsapp.log
-.claude/
+
+# Python cache
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+build/
+develop-eggs/
+dist/
+downloads/
+eggs/
+.eggs/
+lib/
+lib64/
+parts/
+sdist/
+var/
+wheels/
+*.egg-info/
+.installed.cfg
+*.egg
+
+# IDE
 .vscode/
-whatsapp-bridge/whatsapp-client.exe
+.idea/
+*.swp
+*.swo
+*~
+
+# OS
+.DS_Store
+Thumbs.db

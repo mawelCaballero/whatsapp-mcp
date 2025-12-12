@@ -1,0 +1,6 @@
+python-dotenv
+fastmcp
+requests
+mysql-connector-python
+openai
+httpx

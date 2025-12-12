@@ -19,10 +19,11 @@ Here's an example of what you can do when it's connected to Claude.
 ### Prerequisites
 
 - Go
-- Python 3.6+
-- Anthropic Claude Desktop app (or Cursor)
+- Python 3.10+
+- Anthropic Claude Desktop app (or Cursor) for stdio mode, or any MCP client for HTTP mode
 - UV (Python package manager), install with `curl -LsSf https://astral.sh/uv/install.sh | sh`
 - FFmpeg (_optional_) - Only needed for audio messages. If you want to send audio files as playable WhatsApp voice messages, they must be in `.ogg` Opus format. With FFmpeg installed, the MCP server will automatically convert non-Opus audio files. Without FFmpeg, you can still send raw audio files using the `send_file` tool.
+- MySQL (_optional_) - By default, the system uses SQLite. For better performance with large message histories, you can configure MySQL instead.
 
 ### Steps
 
@@ -33,7 +34,50 @@ Here's an example of what you can do when it's connected to Claude.
    cd whatsapp-mcp
    ```
 
-2. **Run the WhatsApp bridge**
+2. **Configure the WhatsApp bridge** (optional)
+
+   The WhatsApp bridge can be configured via environment variables in `whatsapp-bridge/.env`. Create this file if it doesn't exist:
+
+   ```bash
+   cd whatsapp-bridge
+   cp .env.example .env  # If example exists, or create new file
+   ```
+
+   Key configuration options:
+
+   ```env
+   # Device name that appears in WhatsApp > Linked Devices
+   DEVICE_NAME=WhatsApp MCP Server
+   
+   # Database engine: 'sqlite' (default) or 'mysql'
+   DB_ENGINE=sqlite
+   
+   # MySQL settings (only if DB_ENGINE=mysql)
+   DB_HOST=localhost
+   DB_PORT=3306
+   DB_USER=root
+   DB_PASS=your_password
+   DB_NAME=whatsapp_bridge
+   
+   # REST API port for the Go bridge
+   API_PORT=9095
+   
+   # MCP Server mode: 'stdio' (default for Claude Desktop) or 'streamable' (for HTTP access)
+   MCP_MODE=stdio
+   
+   # MCP Server HTTP settings (only if MCP_MODE=streamable)
+   MCP_HOST=0.0.0.0
+   MCP_PORT=9096
+   ```
+
+   **Database Setup**:
+   - **SQLite** (default): No additional setup required. Database files are created automatically in `whatsapp-bridge/store/`.
+   - **MySQL**: Create the database and tables using the provided SQL schema:
+     ```bash
+     mysql -u root -p < whatsapp-bridge/etc/mysql.sql
+     ```
+
+3. **Run the WhatsApp bridge**
 
    Navigate to the whatsapp-bridge directory and run the Go application:
 
@@ -46,7 +90,11 @@ Here's an example of what you can do when it's connected to Claude.
 
    After approximately 20 days, you will might need to re-authenticate.
 
-3. **Connect to the MCP server**
+4. **Connect to the MCP server**
+
+   The MCP server supports two modes of operation:
+
+   ### **Stdio Mode** (Default - for Claude Desktop/Cursor)
 
    Copy the below json with the appropriate {{PATH}} values:
 
@@ -78,7 +126,28 @@ Here's an example of what you can do when it's connected to Claude.
    ~/.cursor/mcp.json
    ```
 
-4. **Restart Claude Desktop / Cursor**
+   Or restart Cursor.
+
+   ### **Streamable HTTP Mode** (for custom integrations)
+
+   To run the MCP server as an HTTP endpoint accessible from any MCP client:
+
+   1. Set `MCP_MODE=streamable` in `whatsapp-bridge/.env`
+   2. Optionally configure `MCP_HOST` and `MCP_PORT` (defaults: 0.0.0.0:9096)
+   3. Start both the WhatsApp bridge and MCP server:
+      ```bash
+      # Terminal 1: Start WhatsApp bridge
+      cd whatsapp-bridge
+      go run main.go
+      
+      # Terminal 2: Start MCP server in HTTP mode
+      cd whatsapp-mcp-server
+      uv run main.py
+      ```
+   4. The MCP server will be available at `http://localhost:9096` (or your configured host/port)
+   5. Connect your MCP client to this HTTP endpoint
+
+5. **Restart Claude Desktop / Cursor**
 
    Open Claude Desktop and you should now see WhatsApp as an available integration.
 
@@ -108,16 +177,20 @@ Without this setup, you'll likely run into errors like:
 
 ## Architecture Overview
 
-This application consists of two main components:
+This application consists of three main components:
 
-1. **Go WhatsApp Bridge** (`whatsapp-bridge/`): A Go application that connects to WhatsApp's web API, handles authentication via QR code, and stores message history in SQLite. It serves as the bridge between WhatsApp and the MCP server.
+1. **Go WhatsApp Bridge** (`whatsapp-bridge/`): A Go application that connects to WhatsApp's web API, handles authentication via QR code, and stores message history. It serves as the bridge between WhatsApp and the MCP server and provides a REST API for message operations.
 
-2. **Python MCP Server** (`whatsapp-mcp-server/`): A Python server implementing the Model Context Protocol (MCP), which provides standardized tools for Claude to interact with WhatsApp data and send/receive messages.
+2. **Python MCP Server** (`whatsapp-mcp-server/`): A Python server implementing the Model Context Protocol (MCP), which provides standardized tools for Claude (or other MCP clients) to interact with WhatsApp data and send/receive messages. Supports both stdio mode (for Claude Desktop/Cursor) and HTTP mode (for custom integrations).
+
+3. **WhatsApp Agent** (`whatsapp-agent/`): An autonomous agent that monitors incoming WhatsApp messages and automatically responds using GPT-4 with access to MCP tools. The agent can search the web (via Tavily), access conversation history, send messages to contacts, and handle multi-step tasks.
 
 ### Data Storage
 
-- All message history is stored in a SQLite database within the `whatsapp-bridge/store/` directory
-- The database maintains tables for chats and messages
+- Message history can be stored in either **SQLite** (default) or **MySQL** (configured via `.env`)
+- SQLite: Database files stored in `whatsapp-bridge/store/` directory
+- MySQL: Centralized database for better performance with large message histories
+- The database maintains tables for chats (`di_chats`) and messages (`ft_messages`)
 - Messages are indexed for efficient searching and retrieval
 
 ## Usage
@@ -139,7 +212,7 @@ Claude can access the following tools to interact with WhatsApp:
 - **send_message**: Send a WhatsApp message to a specified phone number or group JID
 - **send_file**: Send a file (image, video, raw audio, document) to a specified recipient
 - **send_audio_message**: Send an audio file as a WhatsApp voice message (requires the file to be an .ogg opus file or ffmpeg must be installed)
-- **download_media**: Download media from a WhatsApp message and get the local file path
+- **download_media**: Download media from a WhatsApp message and get the local file path or base64-encoded content
 
 ### Media Handling Features
 
@@ -157,15 +230,120 @@ You can send various media types to your WhatsApp contacts:
 
 #### Media Downloading
 
-By default, just the metadata of the media is stored in the local database. The message will indicate that media was sent. To access this media you need to use the download_media tool which takes the `message_id` and `chat_jid` (which are shown when printing messages containing the meda), this downloads the media and then returns the file path which can be then opened or passed to another tool.
+By default, just the metadata of the media is stored in the local database. The message will indicate that media was sent. To access this media you need to use the `download_media` tool:
+
+- **Parameters**:
+  - `message_id`: The ID of the message (shown when listing messages with media)
+  - `chat_jid`: Optional - The chat JID (auto-detected if not provided)
+  - `return_base64`: Optional boolean (default: false)
+    - `false`: Returns the local file path where media was downloaded
+    - `true`: Returns the media content as a base64-encoded string (useful for direct API integration or embedding in responses)
+
+- **Usage examples**:
+  ```python
+  # Get file path
+  download_media(message_id="ABC123...")
+  # Returns: {"success": true, "file_path": "/path/to/file.jpg"}
+  
+  # Get base64 content
+  download_media(message_id="ABC123...", return_base64=true)
+  # Returns: {"success": true, "base64_content": "iVBORw0KGgo..."}
+  ```
+
+- **Note**: WhatsApp media files expire after approximately 30 days. Only recent media can be downloaded from WhatsApp's servers.
+
+## WhatsApp Agent
+
+The WhatsApp Agent is an autonomous assistant that monitors your incoming WhatsApp messages and automatically responds using GPT-4 with access to all MCP tools.
+
+### Features
+
+- **Autonomous Message Processing**: Continuously monitors for new incoming messages and generates intelligent responses
+- **Multi-Tool Access**: Can use all WhatsApp MCP tools (search contacts, send messages, get conversation context, etc.)
+- **Web Search Integration**: Integrated with Tavily for real-time web searches to answer questions with current information
+- **Multi-Language Support**: Automatically detects and responds in the language of the conversation
+- **Contact Message Forwarding**: Can send messages to other contacts in your address book on your behalf
+- **Conversation Context**: Maintains context from previous messages (up to 100 messages) for coherent conversations
+
+### Configuration
+
+Configure the agent in your root `.env` file:
+
+```env
+# OpenAI Configuration
+OPENAI_API_KEY=sk-your-openai-api-key
+
+# Tavily Search (optional but recommended for web searches)
+TAVILY=yes  # Set to 'yes' to enable web search capabilities
+TAVILY_CMD=@modelcontextprotocol/server-tavily
+TAVILY_API_KEY=tvly-your-tavily-api-key  # Get free key at tavily.com
+
+# MCP Mode (should match your MCP server configuration)
+MCP_MODE=streamable  # or 'stdio'
+MCP_HOST=0.0.0.0
+MCP_PORT=9096
+```
+
+### Running the Agent
+
+Make sure both the WhatsApp bridge and MCP server are running, then start the agent:
+
+```bash
+# Activate the virtual environment
+source venv/bin/activate
+
+# Run the agent
+python whatsapp-agent/agent.py
+```
+
+The agent will:
+1. Connect to the MCP server (WhatsApp and optionally Tavily)
+2. Start monitoring for new incoming messages
+3. Process each message with GPT-4
+4. Generate and send responses automatically
+
+### Agent Capabilities
+
+The agent is designed to:
+
+- **Answer questions** using conversation context and web search when needed
+- **Send messages to contacts**: When you say "Tell Juan that..." or "Send Maria...", it will:
+  1. Search for the contact by name
+  2. Send them the message you specified
+  3. Confirm back to you what was sent
+- **Provide current information**: Automatically searches the web for news, weather, stock prices, etc.
+- **Maintain natural conversations**: Adapts language and tone based on context
+- **Handle media**: Can work with images, videos, and audio messages (through MCP tools)
+
+### Example Interactions
+
+```
+You: "What's the weather like in Madrid today?"
+Agent: [Searches web via Tavily] "Today in Madrid it's partly cloudy with temperatures..."
+
+You: "Tell Juan we're meeting at 5pm tomorrow"
+Agent: [Searches contact "Juan", sends message] "I've sent Juan: 'We're meeting at 5pm tomorrow'"
+
+You: "What did Maria say yesterday?"
+Agent: [Retrieves conversation context] "Yesterday Maria said..."
+```
+
+### Important Notes
+
+- The agent processes messages **automatically** - it will respond to all incoming messages
+- Messages are marked as processed to avoid duplicate responses
+- The agent requires an OpenAI API key (uses GPT-4 Turbo)
+- Tavily integration is optional but recommended for current information queries
+- The agent respects conversation context and language preferences
 
 ## Technical Details
 
 1. Claude sends requests to the Python MCP server
-2. The MCP server queries the Go bridge for WhatsApp data or directly to the SQLite database
-3. The Go accesses the WhatsApp API and keeps the SQLite database up to date
+2. The MCP server queries the Go bridge for WhatsApp data or directly to the database
+3. The Go bridge accesses the WhatsApp API and keeps the database up to date
 4. Data flows back through the chain to Claude
 5. When sending messages, the request flows from Claude through the MCP server to the Go bridge and to WhatsApp
+6. The WhatsApp Agent operates independently, monitoring the database for new messages and using the MCP server to process and respond
 
 ## Troubleshooting
 

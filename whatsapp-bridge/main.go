@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"context"
 	"database/sql"
 	"encoding/binary"
@@ -17,6 +18,7 @@ import (
 	"syscall"
 	"time"
 
+	_ "github.com/go-sql-driver/mysql"
 	_ "github.com/mattn/go-sqlite3"
 	"github.com/mdp/qrterminal"
 
@@ -31,6 +33,43 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
+// loadEnv loads environment variables from .env file
+func loadEnv() error {
+	file, err := os.Open("../.env")
+	if err != nil {
+		// .env file is optional
+		return nil
+	}
+	defer file.Close()
+
+	scanner := bufio.NewScanner(file)
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
+		// Skip empty lines and comments
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+
+		// Split on first =
+		parts := strings.SplitN(line, "=", 2)
+		if len(parts) == 2 {
+			key := strings.TrimSpace(parts[0])
+			value := strings.TrimSpace(parts[1])
+			os.Setenv(key, value)
+		}
+	}
+
+	return scanner.Err()
+}
+
+// getEnvOrDefault returns environment variable value or default
+func getEnvOrDefault(key, defaultValue string) string {
+	if value := os.Getenv(key); value != "" {
+		return value
+	}
+	return defaultValue
+}
+
 // Message represents a chat message for our client
 type Message struct {
 	Time      time.Time
@@ -43,7 +82,8 @@ type Message struct {
 
 // Database handler for storing message history
 type MessageStore struct {
-	db *sql.DB
+	db       *sql.DB
+	dbEngine string
 }
 
 // Initialize message store
@@ -53,44 +93,120 @@ func NewMessageStore() (*MessageStore, error) {
 		return nil, fmt.Errorf("failed to create store directory: %v", err)
 	}
 
-	// Open SQLite database for messages
-	db, err := sql.Open("sqlite3", "file:store/messages.db?_foreign_keys=on")
-	if err != nil {
-		return nil, fmt.Errorf("failed to open message database: %v", err)
+	// Get database engine from environment variable
+	dbEngine := getEnvOrDefault("DB_ENGINE", "sqlite")
+
+	var db *sql.DB
+	var err error
+	var schemaPath string
+
+	switch strings.ToLower(dbEngine) {
+	case "mysql":
+		// MySQL configuration
+		dbHost := getEnvOrDefault("DB_HOST", "localhost")
+		dbPort := getEnvOrDefault("DB_PORT", "3306")
+		dbUser := getEnvOrDefault("DB_USER", "root")
+		dbPass := getEnvOrDefault("DB_PASS", "")
+		dbName := getEnvOrDefault("DB_NAME", "whatsapp_bridge")
+
+		// First, connect without database to check/create it
+		dsnWithoutDB := fmt.Sprintf("%s:%s@tcp(%s:%s)/?parseTime=true&charset=utf8mb4&collation=utf8mb4_unicode_ci",
+			dbUser, dbPass, dbHost, dbPort)
+
+		tempDB, err := sql.Open("mysql", dsnWithoutDB)
+		if err != nil {
+			return nil, fmt.Errorf("failed to connect to MySQL server: %v", err)
+		}
+
+		// Create database if it doesn't exist
+		_, err = tempDB.Exec(fmt.Sprintf("CREATE DATABASE IF NOT EXISTS %s CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci", dbName))
+		if err != nil {
+			tempDB.Close()
+			return nil, fmt.Errorf("failed to create database: %v", err)
+		}
+		tempDB.Close()
+
+		// Now connect to the specific database
+		dsn := fmt.Sprintf("%s:%s@tcp(%s:%s)/%s?parseTime=true&charset=utf8mb4&collation=utf8mb4_unicode_ci",
+			dbUser, dbPass, dbHost, dbPort, dbName)
+
+		db, err = sql.Open("mysql", dsn)
+		if err != nil {
+			return nil, fmt.Errorf("failed to open MySQL database: %v", err)
+		}
+
+		// Test connection
+		if err = db.Ping(); err != nil {
+			db.Close()
+			return nil, fmt.Errorf("failed to connect to MySQL: %v", err)
+		}
+
+		schemaPath = filepath.Join("etc", "mysql.sql")
+
+	case "sqlite":
+		// SQLite configuration
+		db, err = sql.Open("sqlite3", "file:store/messages.db?_foreign_keys=on")
+		if err != nil {
+			return nil, fmt.Errorf("failed to open SQLite database: %v", err)
+		}
+
+		schemaPath = filepath.Join("etc", "sqlite.sql")
+
+	default:
+		return nil, fmt.Errorf("unsupported database engine: %s (supported: sqlite, mysql)", dbEngine)
 	}
 
-	// Create tables if they don't exist
-	_, err = db.Exec(`
-		CREATE TABLE IF NOT EXISTS chats (
-			jid TEXT PRIMARY KEY,
-			name TEXT,
-			last_message_time TIMESTAMP
-		);
-		
-		CREATE TABLE IF NOT EXISTS messages (
-			id TEXT,
-			chat_jid TEXT,
-			sender TEXT,
-			content TEXT,
-			timestamp TIMESTAMP,
-			is_from_me BOOLEAN,
-			media_type TEXT,
-			filename TEXT,
-			url TEXT,
-			media_key BLOB,
-			file_sha256 BLOB,
-			file_enc_sha256 BLOB,
-			file_length INTEGER,
-			PRIMARY KEY (id, chat_jid),
-			FOREIGN KEY (chat_jid) REFERENCES chats(jid)
-		);
-	`)
+	// Read and execute schema from file
+	schemaBytes, err := os.ReadFile(schemaPath)
 	if err != nil {
 		db.Close()
-		return nil, fmt.Errorf("failed to create tables: %v", err)
+		return nil, fmt.Errorf("failed to read schema file %s: %v", schemaPath, err)
 	}
 
-	return &MessageStore{db: db}, nil
+	// Execute the schema SQL
+	if strings.ToLower(dbEngine) == "mysql" {
+		// MySQL requires executing statements separately
+		// Split by semicolon and filter out comments and empty lines
+		schema := string(schemaBytes)
+		lines := strings.Split(schema, "\n")
+		var currentStmt strings.Builder
+
+		for _, line := range lines {
+			trimmed := strings.TrimSpace(line)
+			// Skip comment-only lines
+			if trimmed == "" || strings.HasPrefix(trimmed, "--") {
+				continue
+			}
+			// Remove inline comments
+			if idx := strings.Index(line, "--"); idx >= 0 {
+				line = line[:idx]
+			}
+			currentStmt.WriteString(line)
+			currentStmt.WriteString(" ")
+
+			// If line ends with semicolon, execute the statement
+			if strings.HasSuffix(strings.TrimSpace(line), ";") {
+				stmt := strings.TrimSpace(currentStmt.String())
+				if stmt != "" && stmt != ";" {
+					_, err = db.Exec(stmt)
+					if err != nil {
+						db.Close()
+						return nil, fmt.Errorf("failed to execute SQL statement: %v\nStatement: %s", err, stmt)
+					}
+				}
+				currentStmt.Reset()
+			}
+		}
+	} else {
+		// SQLite can execute multiple statements at once
+		_, err = db.Exec(string(schemaBytes))
+		if err != nil {
+			db.Close()
+			return nil, fmt.Errorf("failed to create tables: %v", err)
+		}
+	}
+
+	return &MessageStore{db: db, dbEngine: strings.ToLower(dbEngine)}, nil
 }
 
 // Close the database connection
@@ -100,10 +216,21 @@ func (store *MessageStore) Close() error {
 
 // Store a chat in the database
 func (store *MessageStore) StoreChat(jid, name string, lastMessageTime time.Time) error {
-	_, err := store.db.Exec(
-		"INSERT OR REPLACE INTO chats (jid, name, last_message_time) VALUES (?, ?, ?)",
-		jid, name, lastMessageTime,
-	)
+	var query string
+	if store.dbEngine == "mysql" {
+		query = `INSERT INTO di_chats (chat_jid, chat_name, chat_last_message_time) 
+			VALUES (?, ?, ?) 
+			ON DUPLICATE KEY UPDATE 
+				chat_name = VALUES(chat_name), 
+				chat_last_message_time = VALUES(chat_last_message_time)`
+	} else {
+		query = `INSERT INTO di_chats (chat_jid, chat_name, chat_last_message_time) 
+			VALUES (?, ?, ?) 
+			ON CONFLICT(chat_jid) DO UPDATE SET 
+				chat_name = excluded.chat_name, 
+				chat_last_message_time = excluded.chat_last_message_time`
+	}
+	_, err := store.db.Exec(query, jid, name, lastMessageTime)
 	return err
 }
 
@@ -115,19 +242,48 @@ func (store *MessageStore) StoreMessage(id, chatJID, sender, content string, tim
 		return nil
 	}
 
-	_, err := store.db.Exec(
-		`INSERT OR REPLACE INTO messages 
-		(id, chat_jid, sender, content, timestamp, is_from_me, media_type, filename, url, media_key, file_sha256, file_enc_sha256, file_length) 
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		id, chatJID, sender, content, timestamp, isFromMe, mediaType, filename, url, mediaKey, fileSHA256, fileEncSHA256, fileLength,
-	)
+	var query string
+	if store.dbEngine == "mysql" {
+		query = `INSERT INTO ft_messages 
+			(msg_whatsapp_id, msg_chat_jid, msg_sender, msg_content, msg_timestamp, msg_is_from_me, msg_media_type, msg_filename, msg_url, msg_media_key, msg_file_sha256, msg_file_enc_sha256, msg_file_length) 
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			ON DUPLICATE KEY UPDATE
+				msg_sender = VALUES(msg_sender),
+				msg_content = VALUES(msg_content),
+				msg_timestamp = VALUES(msg_timestamp),
+				msg_is_from_me = VALUES(msg_is_from_me),
+				msg_media_type = VALUES(msg_media_type),
+				msg_filename = VALUES(msg_filename),
+				msg_url = VALUES(msg_url),
+				msg_media_key = VALUES(msg_media_key),
+				msg_file_sha256 = VALUES(msg_file_sha256),
+				msg_file_enc_sha256 = VALUES(msg_file_enc_sha256),
+				msg_file_length = VALUES(msg_file_length)`
+	} else {
+		query = `INSERT INTO ft_messages 
+			(msg_whatsapp_id, msg_chat_jid, msg_sender, msg_content, msg_timestamp, msg_is_from_me, msg_media_type, msg_filename, msg_url, msg_media_key, msg_file_sha256, msg_file_enc_sha256, msg_file_length) 
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			ON CONFLICT(msg_whatsapp_id, msg_chat_jid) DO UPDATE SET
+				msg_sender = excluded.msg_sender,
+				msg_content = excluded.msg_content,
+				msg_timestamp = excluded.msg_timestamp,
+				msg_is_from_me = excluded.msg_is_from_me,
+				msg_media_type = excluded.msg_media_type,
+				msg_filename = excluded.msg_filename,
+				msg_url = excluded.msg_url,
+				msg_media_key = excluded.msg_media_key,
+				msg_file_sha256 = excluded.msg_file_sha256,
+				msg_file_enc_sha256 = excluded.msg_file_enc_sha256,
+				msg_file_length = excluded.msg_file_length`
+	}
+	_, err := store.db.Exec(query, id, chatJID, sender, content, timestamp, isFromMe, mediaType, filename, url, mediaKey, fileSHA256, fileEncSHA256, fileLength)
 	return err
 }
 
 // Get messages from a chat
 func (store *MessageStore) GetMessages(chatJID string, limit int) ([]Message, error) {
 	rows, err := store.db.Query(
-		"SELECT sender, content, timestamp, is_from_me, media_type, filename FROM messages WHERE chat_jid = ? ORDER BY timestamp DESC LIMIT ?",
+		"SELECT msg_sender, msg_content, msg_timestamp, msg_is_from_me, msg_media_type, msg_filename FROM ft_messages WHERE msg_chat_jid = ? ORDER BY msg_timestamp DESC LIMIT ?",
 		chatJID, limit,
 	)
 	if err != nil {
@@ -152,7 +308,7 @@ func (store *MessageStore) GetMessages(chatJID string, limit int) ([]Message, er
 
 // Get all chats
 func (store *MessageStore) GetChats() (map[string]time.Time, error) {
-	rows, err := store.db.Query("SELECT jid, last_message_time FROM chats ORDER BY last_message_time DESC")
+	rows, err := store.db.Query("SELECT chat_jid, chat_last_message_time FROM di_chats ORDER BY chat_last_message_time DESC")
 	if err != nil {
 		return nil, err
 	}
@@ -429,8 +585,12 @@ func handleMessage(client *whatsmeow.Client, messageStore *MessageStore, msg *ev
 	// Extract media info
 	mediaType, filename, url, mediaKey, fileSHA256, fileEncSHA256, fileLength := extractMediaInfo(msg.Message)
 
+	// Log what we extracted
+	logger.Infof("Extracted from message %s: content='%s', mediaType='%s'", msg.Info.ID, content, mediaType)
+
 	// Skip if there's no content and no media
 	if content == "" && mediaType == "" {
+		logger.Infof("Skipping message %s - no content and no media", msg.Info.ID)
 		return
 	}
 
@@ -487,7 +647,7 @@ type DownloadMediaResponse struct {
 // Store additional media info in the database
 func (store *MessageStore) StoreMediaInfo(id, chatJID, url string, mediaKey, fileSHA256, fileEncSHA256 []byte, fileLength uint64) error {
 	_, err := store.db.Exec(
-		"UPDATE messages SET url = ?, media_key = ?, file_sha256 = ?, file_enc_sha256 = ?, file_length = ? WHERE id = ? AND chat_jid = ?",
+		"UPDATE ft_messages SET msg_url = ?, msg_media_key = ?, msg_file_sha256 = ?, msg_file_enc_sha256 = ?, msg_file_length = ? WHERE msg_whatsapp_id = ? AND msg_chat_jid = ?",
 		url, mediaKey, fileSHA256, fileEncSHA256, fileLength, id, chatJID,
 	)
 	return err
@@ -500,7 +660,7 @@ func (store *MessageStore) GetMediaInfo(id, chatJID string) (string, string, str
 	var fileLength uint64
 
 	err := store.db.QueryRow(
-		"SELECT media_type, filename, url, media_key, file_sha256, file_enc_sha256, file_length FROM messages WHERE id = ? AND chat_jid = ?",
+		"SELECT msg_media_type, msg_filename, msg_url, msg_media_key, msg_file_sha256, msg_file_enc_sha256, msg_file_length FROM ft_messages WHERE msg_whatsapp_id = ? AND msg_chat_jid = ?",
 		id, chatJID,
 	).Scan(&mediaType, &filename, &url, &mediaKey, &fileSHA256, &fileEncSHA256, &fileLength)
 
@@ -571,7 +731,7 @@ func downloadMedia(client *whatsmeow.Client, messageStore *MessageStore, message
 	if err != nil {
 		// Try to get basic info if extended info isn't available
 		err = messageStore.db.QueryRow(
-			"SELECT media_type, filename FROM messages WHERE id = ? AND chat_jid = ?",
+			"SELECT msg_media_type, msg_filename FROM ft_messages WHERE msg_whatsapp_id = ? AND msg_chat_jid = ?",
 			messageID, chatJID,
 		).Scan(&mediaType, &filename)
 
@@ -641,7 +801,8 @@ func downloadMedia(client *whatsmeow.Client, messageStore *MessageStore, message
 	}
 
 	// Download the media using whatsmeow client
-	mediaData, err := client.Download(context.Background(), downloader)
+	ctx := context.Background()
+	mediaData, err := client.Download(ctx, downloader)
 	if err != nil {
 		return false, "", "", "", fmt.Errorf("failed to download media: %v", err)
 	}
@@ -676,7 +837,7 @@ func extractDirectPathFromURL(url string) string {
 }
 
 // Start a REST API server to expose the WhatsApp client functionality
-func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, port int) {
+func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, port string) {
 	// Handler for sending messages
 	http.HandleFunc("/api/send", func(w http.ResponseWriter, r *http.Request) {
 		// Only allow POST requests
@@ -775,7 +936,7 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, port 
 	})
 
 	// Start the server
-	serverAddr := fmt.Sprintf(":%d", port)
+	serverAddr := fmt.Sprintf(":%s", port)
 	fmt.Printf("Starting REST API server on %s...\n", serverAddr)
 
 	// Run server in a goroutine so it doesn't block
@@ -787,6 +948,11 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, port 
 }
 
 func main() {
+	// Load environment variables from .env file
+	if err := loadEnv(); err != nil {
+		fmt.Printf("Warning: failed to load .env file: %v\n", err)
+	}
+
 	// Set up logger
 	logger := waLog.Stdout("Client", "INFO", true)
 	logger.Infof("Starting WhatsApp client...")
@@ -800,14 +966,17 @@ func main() {
 		return
 	}
 
-	container, err := sqlstore.New(context.Background(), "sqlite3", "file:store/whatsapp.db?_foreign_keys=on", dbLog)
+	ctx := context.Background()
+
+	// WhatsApp session data always uses SQLite (managed by whatsmeow library)
+	container, err := sqlstore.New(ctx, "sqlite3", "file:store/whatsapp.db?_foreign_keys=on", dbLog)
 	if err != nil {
 		logger.Errorf("Failed to connect to database: %v", err)
 		return
 	}
 
 	// Get device store - This contains session information
-	deviceStore, err := container.GetFirstDevice(context.Background())
+	deviceStore, err := container.GetFirstDevice(ctx)
 	if err != nil {
 		if err == sql.ErrNoRows {
 			// No device exists, create one
@@ -818,6 +987,12 @@ func main() {
 			return
 		}
 	}
+
+	// Configure device name
+	deviceName := getEnvOrDefault("DEVICE_NAME", "WhatsApp MCP Server")
+	logger.Infof("Configuring device name: %s", deviceName)
+	deviceStore.BusinessName = deviceName
+	deviceStore.PushName = deviceName
 
 	// Create client instance
 	client := whatsmeow.NewClient(deviceStore, logger)
@@ -836,8 +1011,13 @@ func main() {
 
 	// Setup event handling for messages and history sync
 	client.AddEventHandler(func(evt interface{}) {
+		// Log all events for debugging
+		logger.Infof("Received event: %T", evt)
+
 		switch v := evt.(type) {
 		case *events.Message:
+			// Log incoming message event
+			logger.Infof("Received message event from %s (chat: %s)", v.Info.Sender, v.Info.Chat)
 			// Process regular messages
 			handleMessage(client, messageStore, v, logger)
 
@@ -903,10 +1083,19 @@ func main() {
 		return
 	}
 
+	// Send presence to make sure we're seen as available
+	err = client.SendPresence(context.Background(), types.PresenceAvailable)
+	if err != nil {
+		logger.Warnf("Failed to send presence: %v", err)
+	} else {
+		logger.Infof("Sent presence: available")
+	}
+
 	fmt.Println("\n✓ Connected to WhatsApp! Type 'help' for commands.")
 
 	// Start REST API server
-	startRESTServer(client, messageStore, 8080)
+	apiPort := getEnvOrDefault("API_PORT", "8083")
+	startRESTServer(client, messageStore, apiPort)
 
 	// Create a channel to keep the main goroutine alive
 	exitChan := make(chan os.Signal, 1)
@@ -926,7 +1115,7 @@ func main() {
 func GetChatName(client *whatsmeow.Client, messageStore *MessageStore, jid types.JID, chatJID string, conversation interface{}, sender string, logger waLog.Logger) string {
 	// First, check if chat already exists in database with a name
 	var existingName string
-	err := messageStore.db.QueryRow("SELECT name FROM chats WHERE jid = ?", chatJID).Scan(&existingName)
+	err := messageStore.db.QueryRow("SELECT chat_name FROM di_chats WHERE chat_jid = ?", chatJID).Scan(&existingName)
 	if err == nil && existingName != "" {
 		// Chat exists with a name, use that
 		logger.Infof("Using existing chat name for %s: %s", chatJID, existingName)
@@ -973,7 +1162,8 @@ func GetChatName(client *whatsmeow.Client, messageStore *MessageStore, jid types
 
 		// If we didn't get a name, try group info
 		if name == "" {
-			groupInfo, err := client.GetGroupInfo(context.Background(), jid)
+			ctx := context.Background()
+			groupInfo, err := client.GetGroupInfo(ctx, jid)
 			if err == nil && groupInfo.Name != "" {
 				name = groupInfo.Name
 			} else {
@@ -988,7 +1178,8 @@ func GetChatName(client *whatsmeow.Client, messageStore *MessageStore, jid types
 		logger.Infof("Getting name for contact: %s", chatJID)
 
 		// Just use contact info (full name)
-		contact, err := client.Store.Contacts.GetContact(context.Background(), jid)
+		ctx := context.Background()
+		contact, err := client.Store.Contacts.GetContact(ctx, jid)
 		if err == nil && contact.FullName != "" {
 			name = contact.FullName
 		} else if sender != "" {
