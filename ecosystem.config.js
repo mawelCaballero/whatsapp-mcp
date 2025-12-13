@@ -1,6 +1,19 @@
 module.exports = {
   apps: [
     {
+      name: 'whatsapp-bridge',
+      cwd: '/home/axtan/git/whatsapp-mcp/whatsapp-bridge',
+      script: '/snap/bin/go',
+      args: 'run main.go',
+      interpreter: 'none',
+      autorestart: true,
+      watch: false,
+      max_memory_restart: '500M',
+      error_file: '/home/axtan/git/whatsapp-mcp/logs/whatsapp-bridge-error.log',
+      out_file: '/home/axtan/git/whatsapp-mcp/logs/whatsapp-bridge-out.log',
+      log_date_format: 'YYYY-MM-DD HH:mm:ss Z'
+    },
+    {
       name: 'whatsapp-mcp-server',
       cwd: '/home/axtan/git/whatsapp-mcp/whatsapp-mcp-server',
       script: '/home/axtan/git/whatsapp-mcp/venv/bin/python',

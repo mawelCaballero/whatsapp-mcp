@@ -259,8 +259,10 @@ The WhatsApp Agent is an autonomous assistant that monitors your incoming WhatsA
 ### Features
 
 - **Autonomous Message Processing**: Continuously monitors for new incoming messages and generates intelligent responses
+- **Image Analysis**: Automatically detects and processes images sent to WhatsApp, providing detailed descriptions, answering questions about images, or extracting information from them (powered by GPT-4o Vision)
 - **Multi-Tool Access**: Can use all WhatsApp MCP tools (search contacts, send messages, get conversation context, etc.)
 - **Web Search Integration**: Integrated with Tavily for real-time web searches to answer questions with current information
+- **Browser Automation**: Optional Playwright integration for advanced web scraping, screenshots, and interactive browser tasks
 - **Multi-Language Support**: Automatically detects and responds in the language of the conversation
 - **Contact Message Forwarding**: Can send messages to other contacts in your address book on your behalf
 - **Conversation Context**: Maintains context from previous messages (up to 100 messages) for coherent conversations
@@ -277,6 +279,10 @@ OPENAI_API_KEY=sk-your-openai-api-key
 TAVILY=yes  # Set to 'yes' to enable web search capabilities
 TAVILY_CMD=@modelcontextprotocol/server-tavily
 TAVILY_API_KEY=tvly-your-tavily-api-key  # Get free key at tavily.com
+
+# Playwright (optional - for browser automation and web scraping)
+PLAYWRIGHT=yes  # Set to 'yes' to enable browser automation
+PLAYWRIGHT_CMD=@executeautomation/playwright-mcp-server
 
 # MCP Mode (should match your MCP server configuration)
 MCP_MODE=streamable  # or 'stdio'
@@ -307,6 +313,7 @@ The agent will:
 The agent is designed to:
 
 - **Answer questions** using conversation context and web search when needed
+- **Analyze images**: When you send an image, the agent can describe what it sees, answer questions about the image, extract text, identify objects, and more
 - **Send messages to contacts**: When you say "Tell Juan that..." or "Send Maria...", it will:
   1. Search for the contact by name
   2. Send them the message you specified
@@ -321,6 +328,12 @@ The agent is designed to:
 You: "What's the weather like in Madrid today?"
 Agent: [Searches web via Tavily] "Today in Madrid it's partly cloudy with temperatures..."
 
+You: [Sends an image of a receipt]
+Agent: [Analyzes image with GPT-4o Vision] "I can see a receipt from Mercadona for 45.67€. The items include..."
+
+You: [Sends a photo] "What do you see in this image?"
+Agent: [Analyzes image] "This appears to be a photo of... with... in the background..."
+
 You: "Tell Juan we're meeting at 5pm tomorrow"
 Agent: [Searches contact "Juan", sends message] "I've sent Juan: 'We're meeting at 5pm tomorrow'"
 
@@ -332,9 +345,12 @@ Agent: [Retrieves conversation context] "Yesterday Maria said..."
 
 - The agent processes messages **automatically** - it will respond to all incoming messages
 - Messages are marked as processed to avoid duplicate responses
-- The agent requires an OpenAI API key (uses GPT-4 Turbo)
+- The agent requires an OpenAI API key and uses:
+  - **GPT-4 Turbo** for text-only messages
+  - **GPT-4o** for messages containing images (enabling vision capabilities)
 - Tavily integration is optional but recommended for current information queries
 - The agent respects conversation context and language preferences
+- Image processing requires the message to be recent (WhatsApp media expires after ~30 days)
 
 ## Technical Details
 

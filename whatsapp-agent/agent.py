@@ -45,19 +45,26 @@ MCP_SERVER_URL = f"http://{client_host}:{MCP_PORT}/mcp"
 USE_TAVILY = os.getenv('TAVILY', 'no').lower() == 'yes'
 TAVILY_CMD = os.getenv('TAVILY_CMD', 'npx')
 
+# Playwright configuration
+USE_PLAYWRIGHT = os.getenv('PLAYWRIGHT', 'no').lower() == 'yes'
+PLAYWRIGHT_CMD = os.getenv('PLAYWRIGHT_CMD', 'npx')
+
 print(f"🔧 Configuration: MCP_MODE={MCP_MODE}, connecting to {MCP_SERVER_URL}")
 if USE_TAVILY:
     print(f"🔧 Tavily enabled: {TAVILY_CMD}")
+if USE_PLAYWRIGHT:
+    print(f"🔧 Playwright enabled: {PLAYWRIGHT_CMD}")
 
 # Global MCP sessions
 mcp_session = None  # WhatsApp MCP session
 tavily_session = None  # Tavily MCP session
+playwright_session = None  # Playwright MCP session
 exit_stack = None
 
 
 async def initialize_mcp():
     """Initialize MCP connections based on configuration."""
-    global mcp_session, tavily_session, exit_stack
+    global mcp_session, tavily_session, playwright_session, exit_stack
     
     if mcp_session is not None:
         return  # Already initialized
@@ -117,6 +124,32 @@ async def initialize_mcp():
                 print(f"⚠️  Failed to connect to Tavily MCP server: {e}")
                 tavily_session = None
         
+        # Initialize Playwright MCP Server if enabled
+        if USE_PLAYWRIGHT:
+            try:
+                print(f"🔌 Connecting to Playwright MCP server...")
+                
+                # Use npx to run the Playwright MCP server
+                playwright_params = StdioServerParameters(
+                    command='npx',
+                    args=['-y', PLAYWRIGHT_CMD],
+                    env=os.environ
+                )
+                
+                playwright_streams_context = stdio_client(playwright_params)
+                playwright_streams = await exit_stack.enter_async_context(playwright_streams_context)
+                playwright_read, playwright_write = playwright_streams
+                
+                playwright_session_context = ClientSession(playwright_read, playwright_write)
+                playwright_session = await exit_stack.enter_async_context(playwright_session_context)
+                await playwright_session.initialize()
+                
+                print(f"✅ Connected to Playwright MCP server")
+                
+            except Exception as e:
+                print(f"⚠️  Failed to connect to Playwright MCP server: {e}")
+                playwright_session = None
+        
     except Exception as e:
         print(f"❌ Failed to connect to MCP server: {e}")
         import traceback
@@ -170,19 +203,58 @@ async def get_mcp_tools():
         except Exception as e:
             print(f"⚠️  Error loading Tavily MCP tools: {e}")
     
+    # Get Playwright tools if available
+    if playwright_session:
+        try:
+            playwright_response = await playwright_session.list_tools()
+            playwright_count = 0
+            
+            for tool in playwright_response.tools:
+                tools.append({
+                    "type": "function",
+                    "function": {
+                        "name": tool.name,
+                        "description": tool.description,
+                        "parameters": tool.inputSchema
+                    },
+                    "_source": "playwright"  # Internal marker
+                })
+                playwright_count += 1
+            
+            print(f"📋 Loaded {playwright_count} tools from Playwright MCP server")
+            
+        except Exception as e:
+            print(f"⚠️  Error loading Playwright MCP tools: {e}")
+    
     return tools
 
 
 async def call_mcp_tool(tool_name: str, arguments: dict, source: str = "whatsapp"):
     """Call a tool on the appropriate MCP server."""
     try:
+        print(f"   🔧 Calling tool: {tool_name}")
+        print(f"      Source: {source}")
+        print(f"      Arguments: {json.dumps(arguments, ensure_ascii=False, indent=2)}")
+        
         if source == "tavily" and tavily_session:
             result = await tavily_session.call_tool(tool_name, arguments)
+        elif source == "playwright" and playwright_session:
+            result = await playwright_session.call_tool(tool_name, arguments)
         else:
             result = await mcp_session.call_tool(tool_name, arguments)
+        
+        print(f"      Result type: {type(result.content)}")
+        if hasattr(result.content, '__len__'):
+            print(f"      Result length: {len(result.content)}")
+        if result.content and len(result.content) > 0:
+            result_preview = str(result.content[0])[:200] if hasattr(result.content[0], '__str__') else str(result.content)[:200]
+            print(f"      Result preview: {result_preview}...")
+        
         return result.content
     except Exception as e:
         print(f"⚠️  Error calling tool {tool_name}: {e}")
+        import traceback
+        traceback.print_exc()
         return f"Error: {e}"
 
 
@@ -326,25 +398,144 @@ def mark_message_as_processed(msg_id: str):
 async def generate_response_with_mcp(msg: dict, available_tools: list) -> str:
     """Generate a response using GPT-4 with MCP tools."""
     try:
+        # Check if the message contains an image
+        has_image = msg.get('msg_media_type') == 'image'
+        image_base64 = None
+        
+        print(f"   📊 Message media type: {msg.get('msg_media_type')}")
+        print(f"   🔍 Has image: {has_image}")
+        
+        if has_image:
+            print(f"   🖼️  Message contains an image, downloading...")
+            print(f"      Message ID: {msg['msg_whatsapp_id']}")
+            print(f"      Chat JID: {msg['msg_chat_jid']}")
+            try:
+                # Download the image in base64 format
+                download_result = await call_mcp_tool("download_media", {
+                    "message_id": msg['msg_whatsapp_id'],
+                    "chat_jid": msg['msg_chat_jid'],
+                    "return_base64": True
+                })
+                
+                print(f"   📦 Download result type: {type(download_result)}")
+                print(f"   📦 Download result length: {len(download_result) if download_result else 0}")
+                
+                if download_result and len(download_result) > 0:
+                    print(f"   📦 First result has text: {hasattr(download_result[0], 'text')}")
+                    if hasattr(download_result[0], 'text'):
+                        result_text = download_result[0].text
+                        print(f"   📄 Result text preview: {result_text[:200]}")
+                        result_data = json.loads(result_text)
+                        print(f"   📊 Result data keys: {result_data.keys()}")
+                        print(f"   📊 Success: {result_data.get('success')}")
+                        
+                        if result_data.get('success'):
+                            image_base64 = result_data.get('base64_content')
+                            if image_base64:
+                                print(f"   ✅ Image downloaded successfully ({len(image_base64)} chars)")
+                                print(f"   🔍 Base64 preview: {image_base64[:50]}...")
+                            else:
+                                print(f"   ⚠️  base64_content is empty or None")
+                        else:
+                            print(f"   ⚠️  Failed to download image: {result_data.get('message')}")
+                else:
+                    print(f"   ⚠️  Download result is empty or invalid")
+            except Exception as e:
+                print(f"   ⚠️  Error downloading image: {e}")
+                import traceback
+                traceback.print_exc()
+        
         # First, get context from previous messages
         print(f"   📚 Getting conversation context...")
-        context_result = await call_mcp_tool("get_message_context", {
+        context_result = await call_mcp_tool("list_messages", {
             "chat_jid": msg['msg_chat_jid'],
-            "message_id": msg['msg_whatsapp_id'],
-            "limit": 100
+            "limit": 100,
+            "include_context": False
         })
         
         # Build context for the system
         context_text = ""
-        if context_result and hasattr(context_result[0], 'text'):
-            context_data = json.loads(context_result[0].text)
-            if context_data.get('messages'):
-                context_text = "\n\nCONVERSATION CONTEXT (last 100 messages):\n"
-                for ctx_msg in context_data['messages']:
-                    sender = "You" if ctx_msg.get('is_from_me') else ctx_msg.get('sender', 'Unknown')
-                    content = ctx_msg.get('content', '')
-                    timestamp = ctx_msg.get('timestamp', '')
-                    context_text += f"[{timestamp}] {sender}: {content}\n"
+        if context_result and len(context_result) > 0:
+            try:
+                # list_messages returns a list of TextContent objects, each containing a message
+                messages_data = []
+                
+                # Parse each TextContent object
+                for result_item in context_result:
+                    if hasattr(result_item, 'text'):
+                        msg_dict = json.loads(result_item.text)
+                        messages_data.append(msg_dict)
+                
+                if messages_data:
+                    num_messages = len(messages_data)
+                    print(f"   📊 Loaded {num_messages} messages from context")
+                    
+                    # Show first few messages for debugging
+                    print(f"\n   📜 === CONTEXT MESSAGES (first 5) ===")
+                    for i, ctx_msg in enumerate(messages_data[:5]):
+                        sender = "You" if ctx_msg.get('is_from_me') else ctx_msg.get('sender', 'Unknown')
+                        content = ctx_msg.get('content', '')[:100]  # First 100 chars
+                        timestamp = ctx_msg.get('timestamp', '')
+                        media = ctx_msg.get('media_type', '')
+                        print(f"   [{i+1}] {timestamp} | {sender} | {media or 'text'}: {content}")
+                    print(f"   === END CONTEXT PREVIEW ===\n")
+                    
+                    # If current message has no image, search for the most recent image in context
+                    # This allows the model to reference previous images in the conversation
+                    if not has_image:
+                        print(f"   🔍 No image in current message, searching for recent image in context...")
+                        for ctx_msg in messages_data:
+                            if ctx_msg.get('media_type') == 'image' and ctx_msg.get('id'):  # Field is 'id'
+                                print(f"   🖼️  Found recent image: {ctx_msg.get('id')} at {ctx_msg.get('timestamp')}")
+                                # Download this image
+                                try:
+                                    download_args = {
+                                        "message_id": ctx_msg.get('id'),  # Field is 'id'
+                                        "return_base64": True
+                                    }
+                                    print(f"   📥 Downloading context image: {download_args}")
+                                    download_result = await call_mcp_tool("download_media", download_args)
+                                    
+                                    if download_result and len(download_result) > 0:
+                                        result_text = download_result[0].text if hasattr(download_result[0], 'text') else str(download_result[0])
+                                        result_data = json.loads(result_text)
+                                        
+                                        if result_data.get('success') and result_data.get('base64_content'):
+                                            image_base64 = result_data.get('base64_content')
+                                            has_image = True
+                                            print(f"   ✅ Context image downloaded successfully (base64 length: {len(image_base64)})")
+                                            break
+                                        else:
+                                            print(f"   ⚠️  Failed to download context image: {result_data.get('message')}")
+                                except Exception as e:
+                                    print(f"   ⚠️  Error downloading context image: {e}")
+                                    import traceback
+                                    traceback.print_exc()
+                    
+                    context_text = f"\n\nCONVERSATION CONTEXT (last {num_messages} messages):\n"
+                    for ctx_msg in messages_data:
+                        sender = "You" if ctx_msg.get('is_from_me') else ctx_msg.get('sender', 'Unknown')
+                        content = ctx_msg.get('content', '')
+                        timestamp = ctx_msg.get('timestamp', '')
+                        message_id = ctx_msg.get('id', '')  # Field is 'id', not 'message_id'
+                        # Add media type indicator if present, with message_id for images
+                        if ctx_msg.get('media_type') == 'image':
+                            media_indicator = f"[image: message_id={message_id}] "
+                        elif ctx_msg.get('media_type'):
+                            media_indicator = f"[{ctx_msg.get('media_type')}] "
+                        else:
+                            media_indicator = ""
+                        context_text += f"[{timestamp}] {sender}: {media_indicator}{content}\n"
+                else:
+                    print(f"   ⚠️  No messages parsed from context result")
+            except json.JSONDecodeError as e:
+                print(f"   ❌ Error parsing context JSON: {e}")
+            except Exception as e:
+                print(f"   ❌ Unexpected error processing context: {e}")
+                import traceback
+                traceback.print_exc()
+        else:
+            print(f"   ⚠️  Context result empty or invalid")
         
         messages = [
             {
@@ -383,8 +574,19 @@ You MUST do:
 CRITICAL! DO NOT say you sent a message without ACTUALLY using send_message. Always execute search_contacts + send_message.
 
 CONTEXT AND PREVIOUS MESSAGES:
-- You already have the complete conversation context below. Use it to give coherent responses.
-- You do NOT need to call get_message_context because you already have all the information.
+- You already have the complete conversation context below (retrieved automatically using list_messages).
+- ALWAYS check the conversation context before responding. Look at the timestamps to understand:
+  * How recently we last spoke (seconds ago, minutes ago, hours ago, days ago)
+  * What we were discussing previously
+  * The natural flow and continuity of our conversation
+- Use this context awareness in your greetings and responses:
+  * If we spoke seconds/minutes ago: Continue naturally without re-greeting ("Yes, of course..." / "About that...")
+  * If we spoke hours ago: Acknowledge the gap casually ("Sure, picking up where we left off..." / "Right, so...")
+  * If we spoke days ago: You can greet warmly but reference our last topic ("Hey! Good to hear from you. About that thing we discussed...")
+  * If this is truly our first interaction: Then greet properly
+- NEVER use generic responses like "How can I help you today?" if we're in the middle of an ongoing conversation
+- Be conversationally natural and context-aware, as a human friend would be
+- You do NOT need to call list_messages or get_message_context manually - the context is already loaded.
 
 CURRENT INFORMATION SEARCH:
 - For current information, news, or recent data, use Tavily tools (especially tavily_search_advanced).
@@ -392,17 +594,75 @@ CURRENT INFORMATION SEARCH:
 - DO NOT mention sources, URLs, or links unless the user EXPLICITLY asks for them.
 - Present information naturally.
 
+IMAGE ANALYSIS:
+- When you receive an image (either in the current message or from recent context), analyze it carefully.
+- You can describe what you see, answer questions about it, or extract information from it.
+- Be specific and thorough in your image descriptions.
+- The image is already included in the conversation - you can see it directly.
+
+IDENTIFYING LOCATIONS OR OBJECTS IN IMAGES:
+- When the user asks to identify a location, object, or wants more information about an image:
+  1. First analyze what you can see in the image directly
+  2. If you need more information (like identifying a specific location, product, or landmark):
+     - Download the image file using download_media with return_base64=false (this gives you the file path)
+     - Use Playwright to search on Google Lens or do a reverse image search
+     - Navigate to https://lens.google.com/ or use Google Images reverse search
+     - Upload the image and extract results
+  3. Combine your visual analysis with search results to provide a complete answer
+- For location identification: Look for landmarks, signs, architecture, and use search tools to confirm
+- Always provide the most accurate and detailed information possible
+
 RESPONSE LANGUAGE:
-- Analyze the complete conversation context to determine the expected language.
-- By default, respond in the same language as the last message received.
-- EXCEPTION: If the last message is a short confirmation ("yes", "ok", "sí", "vale"), keep the previous language.
-- If you detect intentional language change (complete question in another language), switch to the new language.{context_text}"""
-            },
-            {
-                "role": "user",
-                "content": f"Chat: {msg['chat_name']}\nSender: {msg['msg_sender']}\nMessage received now: {msg['msg_content']}\n\nRespond directly to the user (your response will be sent automatically via WhatsApp)."
+- Respond in the PRIMARY LANGUAGE of the conversation based on recent message history.
+- Analyze the last 5-10 messages to identify the main language being used.
+- ONLY switch languages if:
+  1. The user explicitly asks you to respond in another language ("respond in English", "contesta en español")
+  2. The user clearly and intentionally switches language (writes multiple complete sentences in a different language)
+- DO NOT switch languages for:
+  - Single words or short phrases in another language mixed into the conversation
+  - Names, greetings, or common expressions (like "ok", "hello", "gracias")
+  - Technical terms or proper nouns
+- When in doubt, maintain the established conversation language.{context_text}"""
             }
         ]
+        
+        # Build user message with optional image
+        user_message_text = f"Chat: {msg['chat_name']}\nSender: {msg['msg_sender']}\n"
+        
+        print(f"   🏗️  Building user message...")
+        print(f"      has_image: {has_image}")
+        print(f"      image_base64 exists: {image_base64 is not None}")
+        
+        if has_image and image_base64:
+            # Message with image - include the image only for the current message
+            print(f"   🖼️  Creating multimodal message with current image")
+            print(f"   📝 Including full context (100 messages) without other images")
+            
+            user_message_content = [
+                {
+                    "type": "text",
+                    "text": f"Chat: {msg['chat_name']}\nSender: {msg['msg_sender']}\nMessage: {msg['msg_content'] or '[Image sent with no caption]'}\n\nAnalyze the image and respond to the user. Your response will be sent automatically via WhatsApp."
+                },
+                {
+                    "type": "image_url",
+                    "image_url": {
+                        "url": f"data:image/jpeg;base64,{image_base64}",
+                        "detail": "high"
+                    }
+                }
+            ]
+            messages.append({
+                "role": "user",
+                "content": user_message_content
+            })
+            print(f"   ✅ Multimodal message created with {len(user_message_content)} parts (text + image)")
+        else:
+            # Text-only message
+            print(f"   📝 Creating text-only message")
+            messages.append({
+                "role": "user",
+                "content": user_message_text + f"Message received now: {msg['msg_content']}\n\nRespond directly to the user (your response will be sent automatically via WhatsApp)."
+            })
         
         max_iterations = 10
         iteration = 0
@@ -419,8 +679,43 @@ RESPONSE LANGUAGE:
         while iteration < max_iterations:
             iteration += 1
             
+            # Always use GPT-4o for best performance (supports vision, tools, and latest features)
+            model = "gpt-4o"
+            
+            print(f"   🤖 Using model: {model}")
+            print(f"   🤖 Message has {len(messages)} messages in conversation")
+            
+            # Log the full request to OpenAI (sanitize base64 images for readability)
+            print(f"\n   📤 === OPENAI REQUEST ===")
+            messages_for_log = []
+            for msg_item in messages:
+                # Create a proper copy of the message dict
+                msg_copy = dict(msg_item)
+                if isinstance(msg_copy.get('content'), list):
+                    # Multimodal message - sanitize image data
+                    content_copy = []
+                    for part in msg_copy['content']:
+                        if part.get('type') == 'image_url':
+                            content_copy.append({
+                                'type': 'image_url',
+                                'image_url': {'url': '[BASE64_IMAGE_DATA_OMITTED]'}
+                            })
+                        else:
+                            content_copy.append(part)
+                    msg_copy['content'] = content_copy
+                messages_for_log.append(msg_copy)
+            
+            print(json.dumps({
+                'model': model,
+                'messages': messages_for_log,
+                'temperature': 0.7,
+                'max_tokens': 1000,
+                'tools_count': len(tools_for_openai) if tools_for_openai else 0
+            }, indent=2, ensure_ascii=False))
+            print(f"   === END REQUEST ===\n")
+            
             response = client.chat.completions.create(
-                model="gpt-4-turbo-preview",
+                model=model,
                 messages=messages,
                 tools=tools_for_openai if tools_for_openai else None,
                 tool_choice="auto" if tools_for_openai else None,
@@ -429,7 +724,24 @@ RESPONSE LANGUAGE:
             )
             
             reply = response.choices[0].message
-            messages.append(reply)
+            # Convert reply to dict to avoid serialization issues
+            reply_dict = {
+                "role": reply.role,
+                "content": reply.content
+            }
+            if reply.tool_calls:
+                reply_dict["tool_calls"] = [
+                    {
+                        "id": tc.id,
+                        "type": tc.type,
+                        "function": {
+                            "name": tc.function.name,
+                            "arguments": tc.function.arguments
+                        }
+                    }
+                    for tc in reply.tool_calls
+                ]
+            messages.append(reply_dict)
             
             # If no tool calls, we're done
             if not reply.tool_calls:
